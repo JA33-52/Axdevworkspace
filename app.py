@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Agenda + Tâches façon Google Calendar / Google Tasks. Aucune dépendance (Python 3)."""
-import base64, html, json, mimetypes, os, re, shutil, sqlite3, threading, time, urllib.parse
+import hashlib, hmac, html, json, mimetypes, os, re, secrets, shutil, sqlite3, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", 8080))
@@ -29,6 +29,13 @@ with db() as c:  # création + migration automatique de l'ancienne version
         for k in cols:
             if k not in have:
                 c.execute(f"ALTER TABLE {t} ADD COLUMN {k} " + ("INTEGER DEFAULT 0" if k in INTS else "TEXT DEFAULT ''"))
+
+with db() as c:  # comptes et sessions
+    c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, salt TEXT, hash TEXT, admin INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid INTEGER, expires REAL)")
+    for t in COLS:
+        if "owner" not in {r[1] for r in c.execute(f"PRAGMA table_info({t})")}:
+            c.execute(f"ALTER TABLE {t} ADD COLUMN owner INTEGER")
 
 PAGE = r"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Mon espace</title>
@@ -105,38 +112,23 @@ select{background:var(--bg);color:var(--txt);border:1px solid var(--line);border
 .note{border:1px solid var(--line);border-top:5px solid;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:4px}.note input,.note textarea{border:0}.note textarea{min-height:110px;resize:vertical}
 .slide{aspect-ratio:16/9;width:min(100%,640px);margin:0 auto;border:1px solid var(--line);border-radius:8px;padding:4%;overflow:hidden;white-space:pre-wrap;text-align:center;display:flex;flex-direction:column;justify-content:center;flex-shrink:0}
 #show{position:fixed;inset:0;z-index:30;background:#111;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;white-space:pre-wrap;text-align:center;padding:6vw;font-size:3vw;cursor:pointer}#show h2{font-size:6vw;margin:0}
-/* ===== thème Liquid Glass ===== */
-:root{--bg:rgba(255,255,255,.45);--bg2:rgba(255,255,255,.18);--solid:rgba(250,251,255,.86);--base:#dfe7ff;--txt:#111428;--mut:#535a75;--line:rgba(60,70,120,.14);--acc:#3b6cff;--edge:rgba(255,255,255,.75);--glow:0 10px 40px rgba(40,50,110,.18)}
-@media(prefers-color-scheme:dark){:root{--bg:rgba(30,34,58,.45);--bg2:rgba(255,255,255,.05);--solid:rgba(28,31,52,.88);--base:#0a0b18;--txt:#f1f3ff;--mut:#a9aecb;--line:rgba(255,255,255,.11);--acc:#6d8dff;--edge:rgba(255,255,255,.16);--glow:0 14px 50px rgba(0,0,0,.45)}}
-body{background:var(--base);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",system-ui,sans-serif}
-body::before{content:"";position:fixed;inset:-25%;z-index:-1;background:radial-gradient(circle at 25% 30%,#5b8cff99,transparent 32%),radial-gradient(circle at 75% 25%,#c86bff88,transparent 30%),radial-gradient(circle at 65% 75%,#ff7ab877,transparent 32%),radial-gradient(circle at 25% 75%,#2ee6c977,transparent 30%);animation:drift 24s ease-in-out infinite alternate}
-@keyframes drift{to{transform:translate(6%,-4%) rotate(12deg)}}
-@media(prefers-reduced-motion:reduce){body::before{animation:none}}
-#rail,#main,#tasks,.lst,.pane{background:var(--bg);backdrop-filter:blur(26px) saturate(180%);-webkit-backdrop-filter:blur(26px) saturate(180%);border:1px solid var(--edge);border-radius:24px;box-shadow:inset 0 1px 0 var(--edge),var(--glow)}
-#rail{margin:8px 0 8px 8px;width:72px}
-#rail button{border-radius:18px;transition:transform .2s,background .2s}#rail button:hover{transform:scale(1.08)}
-#rail .on{background:linear-gradient(145deg,var(--edge),transparent);box-shadow:inset 0 1px 0 var(--edge),0 4px 14px #0002}
-button,.btn,.lk{background:linear-gradient(180deg,var(--edge),rgba(255,255,255,.04));border-color:var(--edge);box-shadow:0 2px 8px #0000001a;transition:transform .15s,filter .15s}
-button:hover,.btn:hover,.lk:hover{background:linear-gradient(180deg,var(--edge),var(--line));filter:brightness(1.06)}button:active{transform:scale(.95)}
-button.pri,.btn.pri,.seg .on,.tabs .on{background:linear-gradient(135deg,var(--acc),#a259ff);color:#fff;border-color:#ffffff55;box-shadow:inset 0 1px 0 #fff6,0 6px 18px #6a5cff55}
-.x,.ic,#rail button{box-shadow:none;background:none}.x:hover{background:var(--line)}
-input,textarea,select{background:var(--bg2);border-color:var(--edge);border-radius:14px}input:focus,textarea:focus,select:focus{outline:2px solid var(--acc)}
-option{background:var(--solid);color:var(--txt)}
-.md{background:#0a0c2055;backdrop-filter:blur(8px)}
-.box,#res,.toast{background:var(--solid);backdrop-filter:blur(30px) saturate(180%);border:1px solid var(--edge);border-radius:26px;box-shadow:inset 0 1px 0 var(--edge),0 24px 70px #0005}
-.li,.tk,.note{border-radius:16px}.note,.slide{background:var(--bg2);box-shadow:inset 0 1px 0 var(--edge),0 6px 18px #0000001f}
-.ev,.chip{border-radius:10px;box-shadow:inset 0 1px 0 #ffffff66,0 3px 10px #0002}.chip.t{box-shadow:none}
-.gw th{background:var(--solid)}
-header h1{font-weight:600;letter-spacing:-.02em}
-@media(max-width:900px){#rail{margin:0 8px 8px;width:auto}#tasks{background:var(--solid);top:110px;bottom:84px}}
-@media print{body::before{display:none}.pane{backdrop-filter:none;border:0;box-shadow:none}}
+:root{--acc:#2563a8}
+@media(prefers-color-scheme:dark){:root{--acc:#4a86c5}}
+body{font-family:"Segoe UI",system-ui,sans-serif}
+button,.btn,.lk,input,textarea,select,.sr input,.big{border-radius:6px}.big{box-shadow:none}
+.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}
+#main,#tasks,.lst,.pane{border-radius:8px;border:1px solid var(--line)}.box{border-radius:8px}
+#rail svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7}
+#rail .me{margin-top:auto;display:flex;flex-direction:column;gap:6px;align-items:center;font-size:11px;flex-shrink:0}
+.me a{color:var(--acc);max-width:58px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#rail .me button{font-size:11px;padding:4px 6px}
+@media(max-width:900px){#rail .me{margin:0;justify-content:center}}
 </style></head><body>
-<nav id="rail"><button id="r_cal" onclick="mod('cal')">📅<small>Agenda</small></button><button id="r_docs" onclick="mod('docs')">📝<small>Docs</small></button><button id="r_sheet" onclick="mod('sheet')">📊<small>Tableur</small></button><button id="r_ct" onclick="mod('ct')">👤<small>Contacts</small></button><button id="r_fl" onclick="mod('fl')">📁<small>Fichiers</small></button><button id="r_notes" onclick="mod('notes')">🗒️<small>Notes</small></button><button id="r_pres" onclick="mod('pres')">🖥️<small>Diapos</small></button><button id="r_forms" onclick="mod('forms')">📋<small>Forms</small></button></nav>
+<nav id="rail"><button id="r_cal" onclick="mod('cal')"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg><small>Agenda</small></button><button id="r_docs" onclick="mod('docs')"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM9 12h7M9 16h7"/></svg><small>Docs</small></button><button id="r_sheet" onclick="mod('sheet')"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 10h16M4 15h16M10 4v16"/></svg><small>Tableur</small></button><button id="r_ct" onclick="mod('ct')"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-6 15-6 16 0"/></svg><small>Contacts</small></button><button id="r_fl" onclick="mod('fl')"><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg><small>Fichiers</small></button><button id="r_notes" onclick="mod('notes')"><svg viewBox="0 0 24 24"><path d="M5 4h14v11l-5 5H5zM14 20v-5h5"/></svg><small>Notes</small></button><button id="r_pres" onclick="mod('pres')"><svg viewBox="0 0 24 24"><path d="M3 4h18v12H3zM12 16v4M8 20h8"/></svg><small>Diapos</small></button><button id="r_forms" onclick="mod('forms')"><svg viewBox="0 0 24 24"><path d="M5 4h14v17H5zM9 9h6M9 13h6M9 17h4"/></svg><small>Forms</small></button><div class="me"><a href="/account" title="Mon compte">__USER__</a><form method="post" action="/logout"><button>Quitter</button></form></div></nav>
 <div id="m_cal" class="mod">
-<header><b class="logo">📅 Agenda</b><button onclick="nav(0)">Aujourd'hui</button><button class="ic" onclick="nav(-1)">‹</button><button class="ic" onclick="nav(1)">›</button>
-<h1 id="ttl"></h1><span class="sp"></span><button id="bell" class="hide" onclick="askN()" title="Activer les notifications">🔔</button><div class="sr"><input id="q" placeholder="Rechercher…" oninput="search()" autocomplete="off"><div id="res" class="hide"></div></div>
+<header><b class="logo">Agenda</b><button onclick="nav(0)">Aujourd'hui</button><button class="ic" onclick="nav(-1)">‹</button><button class="ic" onclick="nav(1)">›</button>
+<h1 id="ttl"></h1><span class="sp"></span><button id="bell" class="hide" onclick="askN()" title="Activer les notifications">Notifications</button><div class="sr"><input id="q" placeholder="Rechercher…" oninput="search()" autocomplete="off"><div id="res" class="hide"></div></div>
 <div class="seg"><button data-v="day" onclick="setView('day')">Jour</button><button data-v="week" onclick="setView('week')">Semaine</button><button data-v="month" onclick="setView('month')">Mois</button></div>
-<button onclick="$('#app').classList.toggle('nt')">✓ Tâches</button></header>
+<button onclick="$('#app').classList.toggle('nt')">Tâches</button></header>
 <div id="app"><aside><button class="pri big" onclick="newEv(iso(new Date()))">+ Créer</button><div id="mini"></div></aside><section id="main"></section><aside id="tasks"></aside></div>
 </div>
 <div id="m_docs" class="mod hide"><div class="two"><div class="lst" id="dl"></div>
@@ -144,21 +136,21 @@ header h1{font-weight:600;letter-spacing:-.02em}
 <button onmousedown="event.preventDefault();fx('bold')"><b>B</b></button><button onmousedown="event.preventDefault();fx('italic')"><i>I</i></button><button onmousedown="event.preventDefault();fx('underline')"><u>U</u></button>
 <button onmousedown="event.preventDefault();fx('formatBlock','h1')">H1</button><button onmousedown="event.preventDefault();fx('formatBlock','h2')">H2</button><button onmousedown="event.preventDefault();fx('formatBlock','p')">¶</button>
 <button onmousedown="event.preventDefault();fx('insertUnorderedList')">• Liste</button><button onmousedown="event.preventDefault();fx('insertOrderedList')">1. Liste</button>
-<button onclick="window.print()" title="Imprimer / PDF">⎙</button><button class="del" onclick="delDoc()">🗑</button></div>
+<button onclick="window.print()" title="Imprimer / PDF">Imprimer</button><button class="del" onclick="delDoc()">Supprimer</button></div>
 <div class="ed" id="de" contenteditable oninput="saveDoc()" onpaste="event.preventDefault();document.execCommand('insertText',false,event.clipboardData.getData('text/plain'))"></div></div></div></div>
 <div id="m_sheet" class="mod hide"><div class="two"><div class="lst" id="sl"></div>
-<div class="pane hide" id="sp"><div class="r tb"><input id="st" placeholder="Titre" oninput="saveSh()" style="flex:1;font-size:16px;min-width:120px"><span class="mut">=A1+B1 · =SUM(A1:A9) · AVERAGE · MIN · MAX · COUNT</span><button onclick="csv()">⇩ CSV</button><button class="del" onclick="delSh()">🗑</button></div>
+<div class="pane hide" id="sp"><div class="r tb"><input id="st" placeholder="Titre" oninput="saveSh()" style="flex:1;font-size:16px;min-width:120px"><span class="mut">=A1+B1 · =SUM(A1:A9) · AVERAGE · MIN · MAX · COUNT</span><button onclick="csv()">CSV</button><button class="del" onclick="delSh()">Supprimer</button></div>
 <div class="gw" id="grid"></div></div></div></div>
 <div id="m_ct" class="mod hide"><div class="two"><div class="lst"><div class="r" style="margin-bottom:8px"><input id="cq" placeholder="Rechercher" oninput="drawCt()" style="flex:1;min-width:0"><button class="pri" onclick="newCt()">+</button></div><div id="cl"></div></div>
 <div class="pane hide" id="cp" style="padding:16px;gap:10px;overflow:auto"><input id="k_name" placeholder="Nom"><input id="k_email" placeholder="E-mail" type="email"><input id="k_phone" placeholder="Téléphone" type="tel"><input id="k_org" placeholder="Société"><textarea id="k_note" rows="4" placeholder="Note"></textarea>
-<div class="r"><button id="k_x" class="del" onclick="delCt()">Supprimer</button><span class="sp"></span><a id="k_m" class="lk" href="#">✉ Écrire</a><a id="k_t" class="lk" href="#">📞 Appeler</a><button class="pri" onclick="saveCt()">Enregistrer</button></div></div></div></div>
-<div id="m_fl" class="mod hide" ondragover="event.preventDefault()" ondrop="event.preventDefault();upF(event.dataTransfer.files)"><div class="pane" style="margin:8px;padding:16px;overflow:auto"><div class="r" style="margin-bottom:12px"><h3 style="margin:0;flex:1">📁 Fichiers</h3><label class="btn pri">Envoyer<input id="fu" type="file" multiple hidden onchange="upF(this.files)"></label></div><div id="fl"></div></div></div>
+<div class="r"><button id="k_x" class="del" onclick="delCt()">Supprimer</button><span class="sp"></span><a id="k_m" class="lk" href="#">Écrire</a><a id="k_t" class="lk" href="#">Appeler</a><button class="pri" onclick="saveCt()">Enregistrer</button></div></div></div></div>
+<div id="m_fl" class="mod hide" ondragover="event.preventDefault()" ondrop="event.preventDefault();upF(event.dataTransfer.files)"><div class="pane" style="margin:8px;padding:16px;overflow:auto"><div class="r" style="margin-bottom:12px"><h3 style="margin:0;flex:1">Fichiers</h3><label class="btn pri">Envoyer<input id="fu" type="file" multiple hidden onchange="upF(this.files)"></label></div><div id="fl"></div></div></div>
 <div id="m_notes" class="mod hide"><div class="pane" style="margin:8px;padding:12px;overflow:auto"><div class="r" style="margin-bottom:12px"><input id="nq" placeholder="Rechercher une note" oninput="drawNotes()" style="flex:1;min-width:0"><button class="pri" onclick="newNote()">+ Note</button></div><div class="grid2" id="notes"></div></div></div>
 <div id="m_pres" class="mod hide"><div class="two"><div class="lst" id="pl"></div>
-<div class="pane hide" id="pp" style="overflow:auto;padding:10px;gap:8px"><div class="r"><input id="pt" placeholder="Nom" oninput="savePres()" style="flex:1;min-width:0"><button class="pri" onclick="play(0)">▶ Présenter</button><button class="del" onclick="delPres()">🗑</button></div>
+<div class="pane hide" id="pp" style="overflow:auto;padding:10px;gap:8px"><div class="r"><input id="pt" placeholder="Nom" oninput="savePres()" style="flex:1;min-width:0"><button class="pri" onclick="play(0)">▶ Présenter</button><button class="del" onclick="delPres()">Supprimer</button></div>
 <div class="tabs" id="th"></div><div class="slide" id="pv"></div><input id="pht" placeholder="Titre de la diapo" oninput="editSlide()"><textarea id="phb" rows="5" placeholder="Contenu" oninput="editSlide()"></textarea><button onclick="delSlide()">Supprimer cette diapo</button></div></div></div>
 <div id="m_forms" class="mod hide"><div class="two"><div class="lst" id="ql_"></div>
-<div class="pane hide" id="qp" style="overflow:auto;padding:12px;gap:8px"><div class="r"><input id="qt" placeholder="Titre" oninput="saveForm()" style="flex:1;min-width:0"><button class="del" onclick="delForm()">🗑</button></div>
+<div class="pane hide" id="qp" style="overflow:auto;padding:12px;gap:8px"><div class="r"><input id="qt" placeholder="Titre" oninput="saveForm()" style="flex:1;min-width:0"><button class="del" onclick="delForm()">Supprimer</button></div>
 <label>Questions (une par ligne)</label><textarea id="qq" rows="5" oninput="saveForm()"></textarea><div>Lien à partager : <a id="qlink" target="_blank" style="color:var(--acc)"></a></div>
 <div class="r"><h3 style="flex:1;margin:0">Réponses</h3><button onclick="answers()">Actualiser</button></div><div id="qa"></div></div></div></div>
 <div id="show" class="hide" onclick="nextS()"></div>
@@ -181,7 +173,7 @@ header h1{font-weight:600;letter-spacing:-.02em}
 const $=s=>document.querySelector(s),pad=n=>String(n).padStart(2,"0");
 const iso=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const api=async(m,u,b)=>(await fetch(u,{method:m,headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined})).json();
+const api=async(m,u,b)=>{const r=await fetch(u,{method:m,headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined});if(r.status==401){location="/login";throw 0}return r.json()};
 const COL=["#039be5","#33b679","#e67c73","#f6bf26","#8e24aa","#616161"],DEF="Mes tâches";
 let view=localStorage.v||(innerWidth<900?"day":"week"),cur=new Date(),E=[],T=[],edT=null,ed=null,fc=COL[0];
 const add=(d,n)=>{const x=new Date(d);x.setDate(x.getDate()+n);return x},ws=d=>add(d,-((d.getDay()+6)%7));
@@ -244,14 +236,14 @@ async function cyc(i){const n={todo:"doing",doing:"done",done:"todo"}[st(T.find(
 /* ---- recherche ---- */
 function search(){const q=$("#q").value.trim().toLowerCase(),r=$("#res");if(!q){r.classList.add("hide");return}
  const m=x=>[x.title,x.place,x.note].some(v=>(v||"").toLowerCase().includes(q));
- const a=E.filter(m).slice(0,8).map(e=>`<div onclick="pick('e',${e.id})">📅 ${esc(e.title)}<small>${fr(D(e.date),{day:"numeric",month:"short"})}${e.time?" "+e.time:""}${e.place?" · "+esc(e.place):""}</small></div>`),
-  b=T.filter(m).slice(0,8).map(t=>`<div onclick="pick('t',${t.id})">☑ ${esc(t.title)}<small>${t.due?fr(D(t.due),{day:"numeric",month:"short"})+" · ":""}${SL[st(t)]}</small></div>`);
+ const a=E.filter(m).slice(0,8).map(e=>`<div onclick="pick('e',${e.id})">${esc(e.title)}<small>${fr(D(e.date),{day:"numeric",month:"short"})}${e.time?" "+e.time:""}${e.place?" · "+esc(e.place):""}</small></div>`),
+  b=T.filter(m).slice(0,8).map(t=>`<div onclick="pick('t',${t.id})">Tâche : ${esc(t.title)}<small>${t.due?fr(D(t.due),{day:"numeric",month:"short"})+" · ":""}${SL[st(t)]}</small></div>`);
  r.innerHTML=[...a,...b].join("")||"<div class='mut'>Aucun résultat</div>";r.classList.remove("hide")}
 function pick(k,id){$("#res").classList.add("hide");$("#q").value="";if(k=="e"){cur=D(E.find(x=>x.id==id).date);render();edit(id)}else editTk(id)}
 /* ---- rappels (pendant que la page est ouverte) ---- */
 const fired=new Set(JSON.parse(localStorage.fired||"[]"));
 function toast(h,sub,key){fired.add(key);localStorage.fired=JSON.stringify([...fired].slice(-300));
- const d=document.createElement("div");d.className="toast";d.innerHTML=`<b>🔔 ${esc(h)}</b><span>${esc(sub)}</span><button onclick="this.parentNode.remove()">OK</button>`;$("#toasts").append(d);
+ const d=document.createElement("div");d.className="toast";d.innerHTML=`<b>${esc(h)}</b><span>${esc(sub)}</span><button onclick="this.parentNode.remove()">OK</button>`;$("#toasts").append(d);
  try{if(window.Notification&&Notification.permission=="granted")new Notification(h,{body:sub});const a=new AudioContext(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();o.stop(a.currentTime+.25)}catch(e){}}
 function check(){const n=Date.now(),td=iso(new Date());
  E.forEach(e=>{if(e.remind===""||e.remind==null||!e.date)return;const s=new Date(e.date+"T"+(e.time||"09:00")).getTime(),k="e"+e.id+e.date+e.time+e.remind;
@@ -273,7 +265,7 @@ const newBtn=(t,f)=>`<button class="pri" style="width:100%;margin-bottom:8px" on
 let NT=[];
 async function loadNotes(){NT=(await byKind("note")).map(d=>({...d,n:J(d.body,{})}));drawNotes()}
 function drawNotes(){const q=$("#nq").value.toLowerCase();
- $("#notes").innerHTML=NT.filter(x=>(x.title+" "+(x.n.text||"")).toLowerCase().includes(q)).sort((a,b)=>(!!b.n.pin)-(!!a.n.pin)||b.id-a.id).map(x=>`<div class="note" style="border-top-color:${COL[x.n.color||0]}"><input value="${esc(x.title)}" placeholder="Titre" onchange="setNote(${x.id},'title',this.value)"><textarea placeholder="Écrire une note…" onchange="setNote(${x.id},'text',this.value)">${esc(x.n.text)}</textarea><div class="r"><button class="x" title="Épingler" onclick="setNote(${x.id},'pin')">${x.n.pin?"📌":"📍"}</button><button class="x" title="Couleur" onclick="setNote(${x.id},'color')">🎨</button><span class="sp"></span><button class="x" onclick="delNote(${x.id})">🗑</button></div></div>`).join("")||"<p class='mut'>Aucune note</p>"}
+ $("#notes").innerHTML=NT.filter(x=>(x.title+" "+(x.n.text||"")).toLowerCase().includes(q)).sort((a,b)=>(!!b.n.pin)-(!!a.n.pin)||b.id-a.id).map(x=>`<div class="note" style="border-top-color:${COL[x.n.color||0]}"><input value="${esc(x.title)}" placeholder="Titre" onchange="setNote(${x.id},'title',this.value)"><textarea placeholder="Écrire une note…" onchange="setNote(${x.id},'text',this.value)">${esc(x.n.text)}</textarea><div class="r"><button class="x" title="Épingler" onclick="setNote(${x.id},'pin')">${x.n.pin?"Désépingler":"Épingler"}</button><button class="x" title="Couleur" onclick="setNote(${x.id},'color')">Couleur</button><span class="sp"></span><button class="x" onclick="delNote(${x.id})">Supprimer</button></div></div>`).join("")||"<p class='mut'>Aucune note</p>"}
 async function newNote(){await create("note","","{}");loadNotes()}
 async function setNote(id,k,v){const x=NT.find(n=>n.id==id);if(k=="title")x.title=v;else if(k=="text")x.n.text=v;else if(k=="pin")x.n.pin=!x.n.pin;else x.n.color=((x.n.color||0)+1)%COL.length;
  await api("PUT","/api/docs/"+id,{title:x.title,body:JSON.stringify(x.n),updated:stamp()});if(k=="pin"||k=="color")drawNotes()}
@@ -358,37 +350,156 @@ if(window.Notification&&Notification.permission=="default")$("#bell").classList.
 load();setInterval(check,20000);setInterval(load,60000);mod(localStorage.m||"cal");
 </script></body></html>"""
 
+FAILS = {}  # essais de connexion ratés par adresse IP
+
+def pwhash(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+
+def add_user(c, name, pw, admin):
+    salt = secrets.token_hex(16)
+    return c.execute("INSERT INTO users(name,salt,hash,admin) VALUES(?,?,?,?)", (name, salt, pwhash(pw, salt), admin)).lastrowid
+
+def adopt(c, uid):  # les données existantes reviennent au premier compte
+    for t in COLS: c.execute(f"UPDATE {t} SET owner=? WHERE owner IS NULL", (uid,))
+    if os.path.isdir(FILES):
+        old = [f for f in os.listdir(FILES) if os.path.isfile(os.path.join(FILES, f))]
+        dest = os.path.join(FILES, str(uid))
+        os.makedirs(dest, exist_ok=True)
+        for f in old: shutil.move(os.path.join(FILES, f), os.path.join(dest, f))
+
+def shell(title, inner):
+    return ("<!doctype html><html lang='fr'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{title}</title><style>:root{{color-scheme:light dark}}body{{font:15px 'Segoe UI',system-ui,sans-serif;max-width:340px;margin:10vh auto;padding:0 16px}}"
+            "h1{font-size:22px}h2{font-size:16px;margin-top:28px}input,button{display:block;width:100%;box-sizing:border-box;font:inherit;padding:9px;margin:8px 0;border:1px solid #8886;border-radius:6px}"
+            "button{background:#2563a8;color:#fff;border:0;cursor:pointer}.err{color:#d93025}</style>"
+            f"<h1>{title}</h1>{inner}").encode()
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-
-    def authed(self):
-        if not PASSWORD: return True
-        h = self.headers.get("Authorization", "")
-        if h.startswith("Basic "):
-            try:
-                return base64.b64decode(h[6:]).decode().split(":", 1)[1] == PASSWORD
-            except Exception: pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Agenda"')
-        self.end_headers()
-        return False
 
     def out(self, data, code=200, ctype="application/json"):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
+    def user(self):
+        t = re.search(r"(?:^|;\s*)sid=([\w-]+)", self.headers.get("Cookie", ""))
+        if not t: return None
+        with lock, db() as c:
+            return c.execute("SELECT u.*, s.token FROM sessions s JOIN users u ON u.id=s.uid WHERE s.token=? AND s.expires>?",
+                             (t[1], time.time())).fetchone()
+
+    def redirect(self, to, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", to)
+        if cookie: self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def fields(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 0 < n <= 4096: return {}
+        return {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}
+
+    def login(self, m):
+        with lock, db() as c:
+            first = not c.execute("SELECT 1 FROM users").fetchone()
+        err = ""
+        if m == "POST":
+            f, ip = self.fields(), self.client_address[0]
+            name, pw, uid = f.get("name", "").strip(), f.get("password", ""), None
+            tries, until = FAILS.get(ip, (0, 0))
+            if time.time() < until:
+                err = "Trop d'essais. Réessaie dans 5 minutes."
+            else:
+                with lock, db() as c:
+                    if first:
+                        if PASSWORD and not hmac.compare_digest(f.get("code", "").encode(), PASSWORD.encode()):
+                            err = "Code d'installation incorrect."
+                        elif not name or len(pw) < 8:
+                            err = "Nom obligatoire et mot de passe de 8 caractères minimum."
+                        elif not c.execute("SELECT 1 FROM users").fetchone():
+                            uid = add_user(c, name, pw, 1)
+                            adopt(c, uid)
+                    else:
+                        r = c.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+                        if r and hmac.compare_digest(pwhash(pw, r["salt"]), r["hash"]): uid = r["id"]
+                        else: err = "Nom ou mot de passe incorrect."
+                    if uid:
+                        token = secrets.token_urlsafe(32)
+                        c.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
+                        c.execute("INSERT INTO sessions VALUES(?,?,?)", (token, uid, time.time() + 30 * 86400))
+                if uid:
+                    FAILS.pop(ip, None)
+                    return self.redirect("/", f"sid={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={30 * 86400}")
+                FAILS[ip] = (tries + 1, time.time() + 300 if tries + 1 >= 5 else 0)
+        code = "<input name='code' type='password' placeholder=\"Code d'installation\" required>" if first and PASSWORD else ""
+        self.out(shell("Créer le compte administrateur" if first else "Connexion",
+            f"<p class='err'>{html.escape(err)}</p><form method='post'>{code}<input name='name' placeholder=\"Nom d'utilisateur\" autocomplete='username' required>"
+            f"<input name='password' type='password' placeholder='Mot de passe' required><button>{'Créer' if first else 'Se connecter'}</button></form>"), ctype="text/html")
+
+    def account(self, m, u):
+        msg = ""
+        if m == "POST":
+            f = self.fields()
+            act, pw = f.get("act"), f.get("password", "")
+            with lock, db() as c:
+                if act == "password":
+                    if not hmac.compare_digest(pwhash(f.get("old", ""), u["salt"]), u["hash"]): msg = "Ancien mot de passe incorrect."
+                    elif len(pw) < 8: msg = "8 caractères minimum."
+                    else:
+                        salt = secrets.token_hex(16)
+                        c.execute("UPDATE users SET salt=?, hash=? WHERE id=?", (salt, pwhash(pw, salt), u["id"]))
+                        c.execute("DELETE FROM sessions WHERE uid=? AND token<>?", (u["id"], u["token"]))
+                        msg = "Mot de passe modifié."
+                elif act == "add" and u["admin"]:
+                    name = f.get("name", "").strip()
+                    if not name or len(pw) < 8: msg = "Nom obligatoire et 8 caractères minimum."
+                    elif c.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone(): msg = "Ce nom existe déjà."
+                    else:
+                        add_user(c, name, pw, 0)
+                        msg = "Compte créé."
+                elif act == "delete" and u["admin"] and f.get("id", "").isdigit() and int(f["id"]) != u["id"]:
+                    uid = int(f["id"])
+                    for t in COLS: c.execute(f"DELETE FROM {t} WHERE owner=?", (uid,))
+                    c.execute("DELETE FROM sessions WHERE uid=?", (uid,))
+                    c.execute("DELETE FROM users WHERE id=?", (uid,))
+                    shutil.rmtree(os.path.join(FILES, str(uid)), ignore_errors=True)
+                    msg = "Compte supprimé."
+        inner = (f"<p><a href='/'>← Retour</a></p><p class='err'>{html.escape(msg)}</p><h2>Changer mon mot de passe</h2><form method='post'>"
+                 "<input type='hidden' name='act' value='password'><input name='old' type='password' placeholder='Ancien mot de passe' required>"
+                 "<input name='password' type='password' placeholder='Nouveau mot de passe' required><button>Modifier</button></form>")
+        if u["admin"]:
+            with lock, db() as c:
+                others = c.execute("SELECT id, name FROM users WHERE id<>?", (u["id"],)).fetchall()
+            inner += ("<h2>Ajouter un compte</h2><form method='post'><input type='hidden' name='act' value='add'><input name='name' placeholder='Nom' required>"
+                      "<input name='password' type='password' placeholder='Mot de passe' autocomplete='new-password' required><button>Ajouter</button></form><h2>Comptes</h2>")
+            inner += "".join(f"<form method='post'><input type='hidden' name='act' value='delete'><input type='hidden' name='id' value='{r['id']}'>"
+                             f"<button>Supprimer {html.escape(r['name'])} et ses données</button></form>" for r in others) or "<p>Aucun autre compte.</p>"
+        self.out(shell("Mon compte", inner), ctype="text/html")
+
     def handle_any(self, m):
-        f = re.fullmatch(r"/f/(\d+)", self.path)
-        if f and m in ("GET", "POST"): return self.form(m, f.group(1))
-        if not self.authed(): return
-        if m == "GET" and self.path in ("/", "/index.html"):
-            return self.out(PAGE.encode(), ctype="text/html")
-        if self.path.startswith(("/api/files", "/files/")): return self.files(m)
-        r = re.fullmatch(r"/api/(events|todos|docs|contacts|answers)(?:/(\d+))?", self.path)
+        path = self.path.split("?")[0]
+        f = re.fullmatch(r"/f/(\d+)", path)
+        if f and m in ("GET", "POST"): return self.form(m, f[1])
+        if path == "/login" and m in ("GET", "POST"): return self.login(m)
+        u = self.user()
+        if not u:
+            if path.startswith(("/api/", "/files/")): return self.out({"error": "auth"}, 401)
+            return self.redirect("/login")
+        self.uid = u["id"]
+        if path == "/logout" and m == "POST":
+            with lock, db() as c: c.execute("DELETE FROM sessions WHERE token=?", (u["token"],))
+            return self.redirect("/login", "sid=; Path=/; Max-Age=0")
+        if path == "/account": return self.account(m, u)
+        if m == "GET" and path in ("/", "/index.html"):
+            return self.out(PAGE.replace("__USER__", html.escape(u["name"])).encode(), ctype="text/html")
+        if path.startswith(("/api/files", "/files/")): return self.files(m)
+        r = re.fullmatch(r"/api/(events|todos|docs|contacts|answers)(?:/(\d+))?", path)
         if not r: return self.out({"error": "not found"}, 404)
         tbl, i = r.group(1), r.group(2)
         n = int(self.headers.get("Content-Length") or 0)
@@ -396,26 +507,28 @@ class H(BaseHTTPRequestHandler):
         d = {k: b[k] for k in COLS[tbl] if k in b}
         with lock, db() as c:
             if m == "GET" and not i:
-                return self.out([dict(x) for x in c.execute(f"SELECT * FROM {tbl} ORDER BY id")])
+                return self.out([dict(x) for x in c.execute(f"SELECT * FROM {tbl} WHERE owner=? ORDER BY id", (self.uid,))])
             if m == "POST" and d:
+                d["owner"] = self.uid
                 c.execute(f"INSERT INTO {tbl}({','.join(d)}) VALUES({','.join('?' * len(d))})", list(d.values()))
             elif m in ("PUT", "PATCH") and i and d:
-                c.execute(f"UPDATE {tbl} SET {','.join(k + '=?' for k in d)} WHERE id=?", [*d.values(), i])
+                c.execute(f"UPDATE {tbl} SET {','.join(k + '=?' for k in d)} WHERE id=? AND owner=?", [*d.values(), i, self.uid])
             elif m == "DELETE" and i:
-                c.execute(f"DELETE FROM {tbl} WHERE id=?", (i,))
+                c.execute(f"DELETE FROM {tbl} WHERE id=? AND owner=?", (i, self.uid))
             else:
                 return self.out({"error": "bad request"}, 400)
         self.out({"ok": True})
 
     def files(self, m):
-        os.makedirs(FILES, exist_ok=True)
+        root = os.path.join(FILES, str(self.uid))
+        os.makedirs(root, exist_ok=True)
         if self.path == "/api/files" and m == "GET":
-            fp = lambda f: os.path.join(FILES, f)
+            fp = lambda f: os.path.join(root, f)
             return self.out([{"name": f, "size": os.path.getsize(fp(f)), "mtime": int(os.path.getmtime(fp(f)))}
-                             for f in sorted(os.listdir(FILES)) if os.path.isfile(fp(f))])
+                             for f in sorted(os.listdir(root)) if os.path.isfile(fp(f))])
         name = os.path.basename(urllib.parse.unquote(self.path.split("?")[0].split("/")[-1]))
         if not name or name.startswith("."): return self.out({"error": "bad name"}, 400)
-        fp = os.path.join(FILES, name)
+        fp = os.path.join(root, name)
         if m == "GET" and os.path.isfile(fp):
             self.send_response(200)
             self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
@@ -439,7 +552,7 @@ class H(BaseHTTPRequestHandler):
 
     def form(self, m, fid):  # page publique : seule partie accessible sans mot de passe
         with lock, db() as c:
-            row = c.execute("SELECT title, body FROM docs WHERE id=? AND kind='form'", (fid,)).fetchone()
+            row = c.execute("SELECT title, body, owner FROM docs WHERE id=? AND kind='form'", (fid,)).fetchone()
         if not row: return self.out(b"Formulaire introuvable", 404, "text/html")
         qs = [q.strip() for q in json.loads(row["body"] or "{}").get("q", "").split("\n") if q.strip()]
         e = html.escape
@@ -453,7 +566,7 @@ class H(BaseHTTPRequestHandler):
             with lock, db() as c:
                 full = c.execute("SELECT COUNT(*) FROM answers WHERE form=?", (fid,)).fetchone()[0] >= 1000
                 if not full:
-                    c.execute("INSERT INTO answers(form,data,date) VALUES(?,?,?)", (fid, json.dumps(data), time.strftime("%Y-%m-%d %H:%M")))
+                    c.execute("INSERT INTO answers(form,data,date,owner) VALUES(?,?,?,?)", (fid, json.dumps(data), time.strftime("%Y-%m-%d %H:%M"), row["owner"]))
             inner = "<p>Formulaire complet.</p>" if full else "<p>Merci, ta réponse est enregistrée.</p>"
         page = ("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                 "<style>body{font:16px system-ui;max-width:520px;margin:30px auto;padding:0 16px}textarea{width:100%}button{padding:8px 20px}</style>"
